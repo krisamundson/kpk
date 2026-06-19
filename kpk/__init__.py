@@ -4,7 +4,7 @@
 __author__ = "Kris Amundson"
 __copyright__ = "Copyright (C) 2026 Kris Amundson"
 __license__ = "GPL-3.0-or-later"
-__version__ = "2.5.2"
+__version__ = "2.5.3"
 
 import base64
 import clipboard
@@ -95,17 +95,35 @@ def gpg_recipients_of(filepath):
 
 
 def gpg_encrypt_file(filepath, data):
-    """Encrypt data bytes to the same recipients as password.gpg, write to file."""
+    """Encrypt data bytes to the same recipients as password.gpg, write to file.
+
+    Writes atomically: encrypt to a temp file first, back up any existing file
+    to a rolling ``.bak``, then replace. The original is only touched once the
+    new ciphertext is safely on disk, so an interrupted or failed write can
+    never truncate or destroy the existing DB.
+    """
+    filepath = pathlib.Path(filepath)
     passwordfile = pathlib.Path.home() / ".kpk" / "password.gpg"
     recipients = gpg_recipients_of(passwordfile)
     if not recipients:
         logger.error(f"Could not determine recipient from {passwordfile}.")
         sys.exit(1)
 
-    args = ["gpg", "--yes", "--armor", "-e", "-o", str(filepath)]
+    tmppath = pathlib.Path(str(filepath) + ".tmp")
+    args = ["gpg", "--yes", "--armor", "-e", "-o", str(tmppath)]
     for r in recipients:
         args.extend(["-r", r])
-    subprocess.run(args, input=data, capture_output=True, check=True)
+    try:
+        subprocess.run(args, input=data, capture_output=True, check=True)
+    except subprocess.CalledProcessError:
+        if tmppath.exists():
+            tmppath.unlink()
+        raise
+
+    # Back up any existing DB before replacing it, then move the new file in.
+    if filepath.exists():
+        os.replace(filepath, pathlib.Path(str(filepath) + ".bak"))
+    os.replace(tmppath, filepath)
 
 
 def db_write(dbpath, db):
@@ -127,26 +145,40 @@ def db_setup(dbpath, migrate=False):
     """
 
     if dbpath.exists():
+        # The DB exists. If we cannot read it, REFUSE to continue -- never
+        # overwrite an existing store just because decryption or parsing
+        # failed (e.g. wrong/cancelled passphrase, missing key, no TTY,
+        # corruption). Doing so would silently destroy the user's secrets.
         try:
             cleartext = gpg_decrypt_file(dbpath)
+        except subprocess.CalledProcessError:
+            logger.error(
+                f"Could not decrypt existing DB at {dbpath}. Refusing to "
+                "overwrite it. Check your GPG key/passphrase and try again."
+            )
+            sys.exit(1)
+        try:
             db = json.loads(cleartext)
-        except (subprocess.CalledProcessError, json.JSONDecodeError):
-            db = None
+        except json.JSONDecodeError:
+            logger.error(
+                f"Existing DB at {dbpath} decrypted but is not valid JSON. "
+                "Refusing to overwrite it; the file may be corrupt."
+            )
+            sys.exit(1)
     else:
-        db = None
-
-    if db is None:
+        # No DB on disk yet -- create a fresh, empty one.
         passwordfile = pathlib.Path.home() / ".kpk" / "password.gpg"
         if not passwordfile.is_file():
             logger.error(f"{passwordfile} not found. Create it before initializing a DB.")
             sys.exit(1)
 
+        db = {"__version__": DB_VERSION}
         try:
-            db = {"__version__": DB_VERSION}
             dbpath.parent.mkdir(parents=False, exist_ok=True)
             db_write(dbpath, db)
         except (FileNotFoundError, subprocess.CalledProcessError) as _e:
             logger.error(f"Problem creating db. {_e}")
+            sys.exit(1)
 
         logger.info(f"Initialized new db: {dbpath}")
         sys.exit()

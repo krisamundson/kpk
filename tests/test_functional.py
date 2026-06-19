@@ -21,6 +21,7 @@ import os
 import pathlib
 import pytest
 import re
+import subprocess
 import sys
 import tempfile
 import kpk
@@ -328,7 +329,7 @@ def test_db_setup_exits_without_password_gpg():
 
 
 def test_db_setup_invalid_json():
-    """db_setup reinitializes when existing file has invalid JSON."""
+    """db_setup refuses to overwrite an existing file with invalid JSON."""
     with tempfile.TemporaryDirectory() as tmpdir:
         homedir = pathlib.Path(tmpdir)
         (homedir / ".kpk").mkdir()
@@ -337,11 +338,34 @@ def test_db_setup_invalid_json():
         dbpath.write_text("not valid json{{{")
 
         with mock.patch("pathlib.Path.home", return_value=homedir):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SystemExit) as exc:
                 kpk.db_setup(dbpath)
+        assert exc.value.code == 1
 
-        data = json.load(dbpath.open())
-        assert data["__version__"] == "3"
+        # The unreadable file must be left intact, never overwritten.
+        assert dbpath.read_text() == "not valid json{{{"
+
+
+def test_db_setup_refuses_overwrite_on_decrypt_failure():
+    """A failed decrypt (wrong/cancelled passphrase, missing key) must NOT overwrite the DB."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        homedir = pathlib.Path(tmpdir)
+        (homedir / ".kpk").mkdir()
+        (homedir / ".kpk" / "password.gpg").write_text("dummy")
+        dbpath = homedir / ".kpk" / "secrets.json.gpg"
+        dbpath.write_bytes(b"original ciphertext")
+
+        def boom(filepath):
+            raise subprocess.CalledProcessError(2, ["gpg", "-d"])
+
+        with mock.patch("pathlib.Path.home", return_value=homedir), \
+             mock.patch("kpk.gpg_decrypt_file", boom):
+            with pytest.raises(SystemExit) as exc:
+                kpk.db_setup(dbpath)
+        assert exc.value.code == 1
+
+        # The existing, intact store must survive a decryption failure untouched.
+        assert dbpath.read_bytes() == b"original ciphertext"
 
 
 def test_db_setup_rejects_unsupported_version():
